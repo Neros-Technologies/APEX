@@ -7,6 +7,9 @@
  * between a ground controller and a distal drone. The host observes live RF
  * metrics via periodic TELEMETRY frames, requests a full config snapshot via
  * GET_CONFIG / CONFIG_REPORT, and may update runtime parameters via SET_CONFIG.
+ * Raw C2 bytes cross in both directions: DISTAL_TLM carries the distal drone's
+ * telemetry up to the host, HOST_TLM carries the host's own link bytes down to
+ * the device for relay.
  *
  * Copyright (c) 2026 Neros Technologies. MIT License — see LICENSE.
  */
@@ -30,7 +33,8 @@ extern "C" {
  * class assumes (§3.2): it keeps CONFIG_REPORT ≤ 255 bytes in the worst case —
  * all four C2 links fully populated, video present, AND the full 8-antenna list
  * (each C2 section is 3 header bytes + 48 blob + 1 antenna_id = 52; total
- * 2 hdr + 4×52 + 12 video + (1 + 8×2) antennas + 2 global = 241). */
+ * 2 hdr + 4×52 + 12 video + (1 + 8×2) antennas + 2 global = 241, plus the
+ * GPIO bindings tail (1 + 2×5) = 252). */
 #ifndef APEX_REPEATER_C2_CONFIG_MAX
 #define APEX_REPEATER_C2_CONFIG_MAX 48u
 #endif
@@ -50,8 +54,12 @@ extern "C" {
 #ifndef APEX_REPEATER_DISTAL_TLM_MAX
 #define APEX_REPEATER_DISTAL_TLM_MAX (APEX_MAX_PAYLOAD_LENGTH - 3u)
 #endif
+/* Max raw bytes in a single HOST_TLM frame — same 3-byte prefix (§6.9). */
+#ifndef APEX_REPEATER_HOST_TLM_MAX
+#define APEX_REPEATER_HOST_TLM_MAX (APEX_MAX_PAYLOAD_LENGTH - 3u)
+#endif
 
-/* Timing constants (§6.9). */
+/* Timing constants (§6.10). */
 #define APEX_REPEATER_TELEMETRY_FIRST_MS   100u   /* first TELEMETRY after class active */
 #define APEX_REPEATER_TELEMETRY_PERIOD_MS  1000u  /* periodic TELEMETRY floor */
 #define APEX_REPEATER_CONFIG_REPLY_MS      500u   /* CONFIG_REPORT after GET_CONFIG */
@@ -68,6 +76,8 @@ typedef enum {
     APEX_RPT_MSG_GET_CONFIG    = 5,
     APEX_RPT_MSG_SET_CONFIG    = 6,
     APEX_RPT_MSG_ANTENNA_CMD   = 7,
+    /* 8 = DISTAL_CMD, reserved and not implemented (§6). */
+    APEX_RPT_MSG_HOST_TLM      = 9,
 } apex_repeater_msg_id_t;
 
 typedef enum {
@@ -217,6 +227,39 @@ typedef struct {
     uint8_t distal_tlm_rate_hz;  /* forwarding rate cap; updatable via SET_CONFIG */
 } apex_repeater_global_config_t;
 
+/* GPIO bindings (§3.3, §6.3): the Device asks the Host to drive connector
+ * Pins 3/4 to signal Host radio activity and state. Host drives, Device senses. */
+#define APEX_REPEATER_MAX_GPIO_BINDINGS    2u     /* one per pin — normative */
+#define APEX_REPEATER_GPIO_PIN_MASK        0x7Fu  /* pin_and_level bits 0–6 */
+#define APEX_REPEATER_GPIO_ACTIVE_HIGH_BIT 0x80u  /* pin_and_level bit 7 */
+/* GET_CONFIG support masks (§6.5): bit n = condition / mode value n. */
+#define APEX_RPT_GPIO_COND_BIT(c) ((uint16_t)(1u << (c)))
+#define APEX_RPT_GPIO_MODE_BIT(m) ((uint8_t)(1u << (m)))
+
+typedef enum {
+    APEX_RPT_GPIO_COND_HOST_RADIO_RX  = 0x01,  /* event */
+    APEX_RPT_GPIO_COND_HOST_RADIO_TX  = 0x02,  /* event */
+    APEX_RPT_GPIO_COND_HOST_RADIO_ANY = 0x03,  /* event: RX or TX */
+    APEX_RPT_GPIO_COND_HOST_PROPS_ON  = 0x04,  /* state: props on, gnd or flying */
+    APEX_RPT_GPIO_COND_HOST_LINK_LOST = 0x05,  /* state */
+} apex_repeater_gpio_condition_t;
+
+typedef enum {
+    APEX_RPT_GPIO_MODE_LEVEL  = 0x00,  /* state conditions */
+    APEX_RPT_GPIO_MODE_PULSE  = 0x01,  /* event conditions; pulse_width_us >= 1 */
+    APEX_RPT_GPIO_MODE_TOGGLE = 0x02,  /* event conditions; one edge per event */
+} apex_repeater_gpio_mode_t;
+
+/* One binding. Wire form packs pin + active_high into pin_and_level, using the
+ * Activation class's encoding unchanged. Read-only: no SET_CONFIG bit. */
+typedef struct {
+    uint8_t  condition;       /* apex_repeater_gpio_condition_t */
+    uint8_t  pin;             /* 3 or 4 */
+    bool     active_high;
+    uint8_t  mode;            /* apex_repeater_gpio_mode_t */
+    uint16_t pulse_width_us;  /* PULSE only (>= 1); 0 otherwise */
+} apex_repeater_gpio_binding_t;
+
 /* Aggregate configuration snapshot (CONFIG_REPORT payload / SET_CONFIG source). */
 typedef struct {
     uint8_t capability_flags;
@@ -225,6 +268,9 @@ typedef struct {
     uint8_t                       antenna_count; /* valid when CAP_ANTENNAS set */
     apex_repeater_antenna_config_t antennas[APEX_REPEATER_MAX_ANTENNAS]; /* indexed by antenna_id */
     apex_repeater_global_config_t  global;
+    /* Optional CONFIG_REPORT tail (§6.3). 0 = none, and the tail is omitted. */
+    uint8_t                        n_gpio_bindings;
+    apex_repeater_gpio_binding_t   gpio_bindings[APEX_REPEATER_MAX_GPIO_BINDINGS];
 } apex_repeater_config_t;
 
 /* ACK payload (§6.4). */
@@ -253,6 +299,16 @@ typedef struct {
      * APEX_OK to accept. */
     apex_status_t (*on_antenna_cmd)(void *user, uint8_t antenna_id, uint16_t bearing_deg);
     void *on_antenna_cmd_user;
+
+    /* Fired when a HOST_TLM frame arrives (§6.9). `bytes` are raw bytes from
+     * the host's own C2 link, in the protocol given by `c2_protocol`
+     * (apex_repeater_c2_protocol_t); relay them over the matching C2 link per
+     * the application's routing. `link_index` is the host-side link the bytes
+     * came from — an opaque tag; 0 for a single-link host. `bytes` are valid
+     * only during the callback. Without this hook HOST_TLM is dropped. */
+    void (*on_host_tlm)(void *user, uint8_t link_index, uint8_t c2_protocol,
+                        const uint8_t *bytes, size_t len);
+    void *on_host_tlm_user;
 } apex_repeater_device_hooks_t;
 
 typedef struct apex_repeater_device {
@@ -271,6 +327,11 @@ typedef struct apex_repeater_device {
     uint32_t last_telemetry_tx_ms;
     bool     first_telemetry_sent;
     apex_device_link_state_t last_link;
+
+    /* Host GPIO support from the last GET_CONFIG (§6.5). A missing tail reads
+     * as 0 — "not found". Cleared when the link drops. */
+    uint16_t host_gpio_conditions;
+    uint8_t  host_gpio_modes;
 } apex_repeater_device_t;
 
 /* Initialize. `initial_config` is copied in; `telemetry` starts zeroed with
@@ -343,15 +404,41 @@ typedef struct {
 typedef struct {
     apex_host_t *core;
     apex_repeater_host_hooks_t hooks;
+    /* GPIO support advertised in GET_CONFIG (§6.5). 0/0 = none; the tail is
+     * then omitted. Set with apex_repeater_host_set_gpio_support(). */
+    uint16_t gpio_conditions_supported;
+    uint8_t  gpio_modes_supported;
 } apex_repeater_host_t;
 
 apex_status_t apex_repeater_host_init(apex_repeater_host_t *h,
                                       apex_host_t *core,
                                       const apex_repeater_host_hooks_t *hooks);
 
-/* Send GET_CONFIG; device replies with CONFIG_REPORT (§6.5). */
+/* Send GET_CONFIG; device replies with CONFIG_REPORT (§6.5). Carries the GPIO
+ * support set by apex_repeater_host_set_gpio_support(), if any. */
 apex_status_t apex_repeater_host_get_config(apex_repeater_host_t *h,
                                             uint8_t device_id);
+
+/* Declare which GPIO conditions and modes this host can drive (§3.3), as
+ * APEX_RPT_GPIO_COND_BIT / APEX_RPT_GPIO_MODE_BIT masks. Advertising a
+ * condition and mode commits the host to driving every well-formed binding
+ * that uses them. Default is none, which tells devices "not found". */
+void apex_repeater_host_set_gpio_support(apex_repeater_host_t *h,
+                                         uint16_t conditions, uint8_t modes);
+
+/* True if a Host should drive this GPIO binding (§3.3): known condition and
+ * mode, the mode fits the condition's kind (LEVEL for state, PULSE/TOGGLE for
+ * events), and PULSE has a non-zero width. A Host MUST NOT drive a binding for
+ * which this returns false — unknown means no signal, never a guess. Bindings
+ * arrive in apex_repeater_config_t via the on_config_report hook. */
+bool apex_repeater_gpio_binding_drivable(const apex_repeater_gpio_binding_t *b);
+
+/* Device side: true if the host will drive binding `index` — it advertised
+ * both its condition and its mode in GET_CONFIG (§6.5). False before any
+ * GET_CONFIG, after the link drops, and for a host that advertised nothing:
+ * "not found", so the line stays idle. */
+bool apex_repeater_device_gpio_binding_driven(const apex_repeater_device_t *d,
+                                              uint8_t index);
 
 /* Send SET_CONFIG. Only sections with their bit set in `update_mask` are
  * included in the frame; others are untouched on the device. The device
@@ -380,6 +467,19 @@ apex_status_t apex_repeater_host_antenna_cmd(apex_repeater_host_t *h,
                                              uint8_t device_id,
                                              uint8_t antenna_id,
                                              uint16_t bearing_deg);
+
+/* Forward raw bytes from the host's own C2 link to the device in a HOST_TLM
+ * frame (§6.9), the mirror of DISTAL_TLM. `bytes` go verbatim — complete
+ * frames of `c2_protocol` (apex_repeater_c2_protocol_t); `link_index` tags
+ * which host-side link they came from (0 for a single-link host). Typical use
+ * is the host's own link statistics so the device can relay them to the
+ * ground. Fire-and-forget: no ACK, and a device that predates HOST_TLM drops
+ * it silently. The host paces itself (§7). */
+apex_status_t apex_repeater_host_send_host_tlm(apex_repeater_host_t *h,
+                                               uint8_t device_id,
+                                               uint8_t link_index,
+                                               uint8_t c2_protocol,
+                                               const uint8_t *bytes, size_t len);
 
 #ifdef __cplusplus
 }

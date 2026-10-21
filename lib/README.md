@@ -186,7 +186,7 @@ Add `apex/include` to your include path. That's it.
 | Activation DISPLAY_TEXT / HOST_DISPLAY_INFO (advisory display channel, §6.7/§6.8) | Yes |
 | Activation GPIO-backed preconditions and HARDWARE_INPUT triggers | Yes |
 | Analog HMI class — device + host (CRSF / MAVLink2, CVBS mode negotiation, CONTROL_DATA) | Yes |
-| Repeater class — device + host (TELEMETRY, CONFIG, antenna list, ANTENNA_CMD, DISTAL_TLM) | Yes |
+| Repeater class — device + host (TELEMETRY, CONFIG, antenna list, ANTENNA_CMD, DISTAL_TLM, HOST_TLM) | Yes |
 | Wayfinding class (traffic_type 4) | No — traffic type reserved; no class implementation |
 | Passthrough / hub routing nodes (USB FS Hub tt 6, MAVLink passthrough tt 7) | No — traffic types reserved only |
 | Legacy-v0 dual-stack | No — v0 frames are dropped (optional dual-stack is out of scope, §3.6.4) |

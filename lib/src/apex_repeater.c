@@ -75,6 +75,53 @@ static size_t dev_build_telemetry(const apex_repeater_device_t *d,
     return i;
 }
 
+/* §6.3 structural rules: at most two bindings, pins 3/4 only, no pin bound
+ * twice. Condition and mode are deliberately not checked — an unrecognised
+ * value is well-formed (forward compatibility) and is simply not driven. */
+static bool gpio_bindings_wellformed(const apex_repeater_gpio_binding_t *b,
+                                     uint8_t n)
+{
+    if (n > APEX_REPEATER_MAX_GPIO_BINDINGS) return false;
+    for (uint8_t i = 0; i < n; i++) {
+        if (b[i].pin != 3u && b[i].pin != 4u) return false;
+        for (uint8_t j = 0; j < i; j++) {
+            if (b[j].pin == b[i].pin) return false;
+        }
+    }
+    return true;
+}
+
+bool apex_repeater_gpio_binding_drivable(const apex_repeater_gpio_binding_t *b)
+{
+    if (!b) return false;
+    bool is_event;
+    switch (b->condition) {
+    case APEX_RPT_GPIO_COND_HOST_RADIO_RX:
+    case APEX_RPT_GPIO_COND_HOST_RADIO_TX:
+    case APEX_RPT_GPIO_COND_HOST_RADIO_ANY: is_event = true;  break;
+    case APEX_RPT_GPIO_COND_HOST_PROPS_ON:
+    case APEX_RPT_GPIO_COND_HOST_LINK_LOST: is_event = false; break;
+    default: return false;                    /* unknown condition */
+    }
+    switch (b->mode) {
+    case APEX_RPT_GPIO_MODE_LEVEL:  return !is_event;
+    case APEX_RPT_GPIO_MODE_PULSE:  return is_event && b->pulse_width_us >= 1u;
+    case APEX_RPT_GPIO_MODE_TOGGLE: return is_event;
+    default:                        return false;  /* unknown mode */
+    }
+}
+
+bool apex_repeater_device_gpio_binding_driven(const apex_repeater_device_t *d,
+                                              uint8_t index)
+{
+    if (!d || index >= d->config.n_gpio_bindings) return false;
+    const apex_repeater_gpio_binding_t *b = &d->config.gpio_bindings[index];
+    if (!apex_repeater_gpio_binding_drivable(b)) return false;
+    if (b->condition >= 16u || b->mode >= 8u) return false;  /* not expressible */
+    return (d->host_gpio_conditions & APEX_RPT_GPIO_COND_BIT(b->condition)) &&
+           (d->host_gpio_modes      & APEX_RPT_GPIO_MODE_BIT(b->mode));
+}
+
 /* Serialize current config into buf as a CONFIG_REPORT frame.
  * Returns frame length, 0 on overflow. */
 static size_t dev_build_config_report(const apex_repeater_device_t *d,
@@ -140,6 +187,24 @@ static size_t dev_build_config_report(const apex_repeater_device_t *d,
     buf[i++] = d->config.global.encryption_state;
     buf[i++] = d->config.global.distal_tlm_rate_hz;
 
+    /* GPIO bindings — optional tail (§6.3). Omitted when there are none, so a
+     * Device without bindings emits a byte-identical pre-§3.3 CONFIG_REPORT. */
+    uint8_t ng = d->config.n_gpio_bindings;
+    if (ng > 0) {
+        if (ng > APEX_REPEATER_MAX_GPIO_BINDINGS) return 0;
+        if (i + 1u + (size_t)ng * 5u > buf_size) return 0;
+        buf[i++] = ng;
+        for (uint8_t g = 0; g < ng; g++) {
+            const apex_repeater_gpio_binding_t *gb = &d->config.gpio_bindings[g];
+            buf[i++] = gb->condition;
+            buf[i++] = (uint8_t)((gb->pin & APEX_REPEATER_GPIO_PIN_MASK) |
+                                 (gb->active_high ? APEX_REPEATER_GPIO_ACTIVE_HIGH_BIT : 0u));
+            buf[i++] = gb->mode;
+            buf[i++] = (uint8_t)(gb->pulse_width_us & 0xFFu);
+            buf[i++] = (uint8_t)(gb->pulse_width_us >> 8);
+        }
+    }
+
     return i;
 }
 
@@ -182,8 +247,15 @@ static void dev_send_config_report(apex_repeater_device_t *d)
  * Device-side command handlers
  * ------------------------------------------------------------------------- */
 
-static void dev_handle_get_config(apex_repeater_device_t *d)
+static void dev_handle_get_config(apex_repeater_device_t *d,
+                                  const uint8_t *body, size_t body_len)
 {
+    /* Host GPIO support — optional tail (§6.5). Absent bytes read as zero
+     * (Core §3.6), and zero means "not found": a host that predates the
+     * fields gives the same definite answer as one that supports nothing. */
+    d->host_gpio_conditions = (body_len >= 2)
+        ? (uint16_t)((uint16_t)body[0] | ((uint16_t)body[1] << 8)) : 0u;
+    d->host_gpio_modes = (body_len >= 3) ? body[2] : 0u;
     dev_send_config_report(d);
 }
 
@@ -326,6 +398,17 @@ static void dev_handle_antenna_cmd(apex_repeater_device_t *d,
     dev_send_ack(d, APEX_RPT_MSG_ANTENNA_CMD, APEX_RPT_ACK_ACCEPTED, 0xFF);
 }
 
+/* HOST_TLM (§6.9): [link_index][c2_protocol][bytes...]. Fire-and-forget —
+ * nothing to ACK, so a short body is simply dropped. */
+static void dev_handle_host_tlm(apex_repeater_device_t *d,
+                                const uint8_t *body, size_t body_len)
+{
+    if (body_len < 2) return;
+    if (!d->hooks.on_host_tlm) return;
+    d->hooks.on_host_tlm(d->hooks.on_host_tlm_user,
+                         body[0], body[1], body + 2, body_len - 2);
+}
+
 /* ---------------------------------------------------------------------------
  * Device-side public API
  * ------------------------------------------------------------------------- */
@@ -340,7 +423,7 @@ void apex_repeater_device_on_rx(apex_repeater_device_t *d,
 
     switch (msg_id) {
     case APEX_RPT_MSG_GET_CONFIG:
-        dev_handle_get_config(d);
+        dev_handle_get_config(d, body, body_len);
         break;
     case APEX_RPT_MSG_SET_CONFIG:
         dev_handle_set_config(d, body, body_len);
@@ -348,8 +431,12 @@ void apex_repeater_device_on_rx(apex_repeater_device_t *d,
     case APEX_RPT_MSG_ANTENNA_CMD:
         dev_handle_antenna_cmd(d, body, body_len);
         break;
+    case APEX_RPT_MSG_HOST_TLM:
+        dev_handle_host_tlm(d, body, body_len);
+        break;
     default:
-        /* TELEMETRY, DISTAL_TLM, CONFIG_REPORT, ACK are Device→Host; ignore. */
+        /* TELEMETRY, DISTAL_TLM, CONFIG_REPORT, ACK are Device→Host; ignore.
+         * Anything else is unrecognised and dropped (§6). */
         break;
     }
 }
@@ -370,6 +457,22 @@ apex_status_t apex_repeater_device_init(apex_repeater_device_t *d,
     /* Validate antenna list size when an antenna list is declared. */
     if ((initial_config->capability_flags & APEX_RPT_CAP_ANTENNAS) &&
         initial_config->antenna_count > APEX_REPEATER_MAX_ANTENNAS) {
+        return APEX_ERR_INVALID_ARGS;
+    }
+    /* GPIO bindings: well-formed, every one drivable (a Device must not declare
+     * a binding a conformant Host would refuse), and the GPIO interface must be
+     * requested in discovery — otherwise the Host ignores them silently (§3.3). */
+    if (!gpio_bindings_wellformed(initial_config->gpio_bindings,
+                                  initial_config->n_gpio_bindings)) {
+        return APEX_ERR_INVALID_ARGS;
+    }
+    for (uint8_t g = 0; g < initial_config->n_gpio_bindings; g++) {
+        if (!apex_repeater_gpio_binding_drivable(&initial_config->gpio_bindings[g])) {
+            return APEX_ERR_INVALID_ARGS;
+        }
+    }
+    if (initial_config->n_gpio_bindings > 0 &&
+        !(core->cfg.interface_flags & APEX_INTERFACE_FLAG_GPIO)) {
         return APEX_ERR_INVALID_ARGS;
     }
     memset(d, 0, sizeof(*d));
@@ -411,6 +514,9 @@ void apex_repeater_device_tick(apex_repeater_device_t *d, uint32_t now_ms)
             d->first_telemetry_sent = false;
             d->last_telemetry_tx_ms = 0;
             d->telemetry_dirty = false;
+            /* Host GPIO support belongs to the session. */
+            d->host_gpio_conditions = 0;
+            d->host_gpio_modes = 0;
         }
         d->last_link = link;
     }
@@ -605,7 +711,33 @@ static void host_handle_config_report(apex_repeater_host_t *h, uint8_t device_id
     /* Global section. */
     if (off + 2 > body_len) return;
     cfg.global.encryption_state   = body[off++];
-    cfg.global.distal_tlm_rate_hz = body[off];
+    cfg.global.distal_tlm_rate_hz = body[off++];
+
+    /* GPIO bindings — optional tail (§6.3); absent ⇒ none. A malformed section
+     * discards only the bindings: the rest of the config is still delivered.
+     * Bytes beyond the sections understood here are ignored (Core §3.6). */
+    if (off < body_len) {
+        apex_repeater_gpio_binding_t gb[APEX_REPEATER_MAX_GPIO_BINDINGS];
+        uint8_t ng = body[off++];
+        if (ng <= APEX_REPEATER_MAX_GPIO_BINDINGS &&
+            off + (size_t)ng * 5u <= body_len) {
+            for (uint8_t g = 0; g < ng; g++) {
+                uint8_t pl = 0;
+                gb[g].condition      = body[off++];
+                pl                   = body[off++];
+                gb[g].pin            = (uint8_t)(pl & APEX_REPEATER_GPIO_PIN_MASK);
+                gb[g].active_high    = (pl & APEX_REPEATER_GPIO_ACTIVE_HIGH_BIT) != 0u;
+                gb[g].mode           = body[off++];
+                gb[g].pulse_width_us = (uint16_t)body[off] |
+                                       ((uint16_t)body[off + 1] << 8);
+                off += 2;
+            }
+            if (gpio_bindings_wellformed(gb, ng)) {
+                cfg.n_gpio_bindings = ng;
+                if (ng > 0) memcpy(cfg.gpio_bindings, gb, sizeof(gb[0]) * ng);
+            }
+        }
+    }
 
     if (h->hooks.on_config_report) {
         h->hooks.on_config_report(h->hooks.on_config_report_user, device_id, &cfg);
@@ -648,7 +780,7 @@ static void host_class_rx(void *user, uint8_t device_id,
         host_handle_ack(h, device_id, body, body_len);
         break;
     default:
-        /* GET_CONFIG, SET_CONFIG, ANTENNA_CMD are Host→Device; ignore. */
+        /* GET_CONFIG, SET_CONFIG, ANTENNA_CMD, HOST_TLM are Host→Device; ignore. */
         break;
     }
 }
@@ -668,8 +800,40 @@ apex_status_t apex_repeater_host_init(apex_repeater_host_t *h,
 apex_status_t apex_repeater_host_get_config(apex_repeater_host_t *h,
                                             uint8_t device_id)
 {
-    uint8_t buf[1] = { APEX_RPT_MSG_GET_CONFIG };
-    return host_send(h, device_id, buf, sizeof(buf));
+    /* GPIO support tail (§6.5), omitted when empty so a host without GPIO
+     * support sends a byte-identical pre-§3.3 GET_CONFIG. */
+    uint8_t buf[4] = { APEX_RPT_MSG_GET_CONFIG };
+    size_t n = 1;
+    if (h->gpio_conditions_supported || h->gpio_modes_supported) {
+        buf[n++] = (uint8_t)(h->gpio_conditions_supported & 0xFFu);
+        buf[n++] = (uint8_t)(h->gpio_conditions_supported >> 8);
+        buf[n++] = h->gpio_modes_supported;
+    }
+    return host_send(h, device_id, buf, n);
+}
+
+apex_status_t apex_repeater_host_send_host_tlm(apex_repeater_host_t *h,
+                                               uint8_t device_id,
+                                               uint8_t link_index,
+                                               uint8_t c2_protocol,
+                                               const uint8_t *bytes, size_t len)
+{
+    if (!h || (!bytes && len > 0)) return APEX_ERR_INVALID_ARGS;
+    if (len > APEX_REPEATER_HOST_TLM_MAX) return APEX_ERR_BUFFER_TOO_SMALL;
+    uint8_t buf[3 + APEX_REPEATER_HOST_TLM_MAX];
+    buf[0] = APEX_RPT_MSG_HOST_TLM;
+    buf[1] = link_index;
+    buf[2] = c2_protocol;
+    if (len > 0) memcpy(buf + 3, bytes, len);
+    return host_send(h, device_id, buf, 3 + len);
+}
+
+void apex_repeater_host_set_gpio_support(apex_repeater_host_t *h,
+                                         uint16_t conditions, uint8_t modes)
+{
+    if (!h) return;
+    h->gpio_conditions_supported = (uint16_t)(conditions & ~1u);  /* bit 0 reserved */
+    h->gpio_modes_supported      = modes;
 }
 
 apex_status_t apex_repeater_host_set_config(apex_repeater_host_t *h,

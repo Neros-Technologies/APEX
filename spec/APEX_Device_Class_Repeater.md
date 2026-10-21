@@ -16,6 +16,7 @@ A Repeater-class Device typically carries:
 - **One or more C2 links** — each a bidirectional command-and-control channel that receives commands from the ground and relays them to the distal drone, and receives telemetry from the distal drone and relays it back. A C2 link is **radio-agnostic**: the underlying link technology (ELRS, a custom FSK/LoRa radio, a serial modem, etc.) is an implementation detail the APEX layer does not model. Each link carries a single C2 **protocol** end-to-end — **CRSF** or **MAVLink** — declared per link ([§3.1](#3-1--c2-link-protocol)). Up to four C2 links are supported per Device; a typical dual-band implementation carries two, and the two need not use the same protocol.
 - **One video link** (optional) — receive-only from the distal drone; the repeater re-broadcasts the received video toward the ground.
 - **Antenna list with per-antenna pointing** (optional) — the device may expose a lightweight, positionally-indexed inventory of its physical antennas ([§3.2](#3-2--antenna-list)). Each RF link (C2 or video) names the antenna it uses, so different links can be on different antennas — or share one. When an antenna is directional, the device reports per-antenna RF-derived bearing and distance to the distal drone; when an antenna is physically aimable, the Host can aim that specific antenna with `ANTENNA_CMD`. The earlier "single shared assembly" device is simply the degenerate case of an antenna list of length one with every link mapped to antenna `0`.
+- **GPIO bindings** (optional) — the Device may ask the Host to signal Host radio activity and state on connector Pins 3 and 4 ([§3.3](#3-3--gpio-bindings)), giving it low-latency timing for coexistence with the Host's own control link.
 
 **The repeater manages its own RF configuration.** Frequencies, bind phrases, packet rates, link protocol, and other radio parameters are provisioned through a separate interface outside of APEX. The APEX channel between the Host (carrier drone) and the Device (repeater) serves two purposes: the Host observes the repeater's current configuration and live RF metrics, and the Host can update selected parameters at runtime.
 
@@ -29,12 +30,12 @@ This document defines **class version 1** of the Repeater class; the class versi
 <a id="2-1--device" name="2-1--device"></a>
 ### 2.1.  Device
 
-After the APEX session is established the Device begins sending `TELEMETRY` frames at ≥ 1 Hz. Each `TELEMETRY` frame is self-describing — it carries a `capability_flags` field so the Host can parse it without having previously received a `CONFIG_REPORT`. When distal-drone telemetry arrives over a C2 link the Device forwards it to the Host as `DISTAL_TLM` frames, rate-limited as described in [§7](#7--distal-tlm-forwarding-policy). The Device responds to a `GET_CONFIG` request with a `CONFIG_REPORT` and acknowledges any `SET_CONFIG` or `ANTENNA_CMD` with an `ACK`.
+After the APEX session is established the Device begins sending `TELEMETRY` frames at ≥ 1 Hz. Each `TELEMETRY` frame is self-describing — it carries a `capability_flags` field so the Host can parse it without having previously received a `CONFIG_REPORT`. When distal-drone telemetry arrives over a C2 link the Device forwards it to the Host as `DISTAL_TLM` frames, rate-limited as described in [§7](#7--distal-tlm-forwarding-policy). The Device responds to a `GET_CONFIG` request with a `CONFIG_REPORT` and acknowledges any `SET_CONFIG` or `ANTENNA_CMD` with an `ACK`. It consumes `HOST_TLM` frames ([§6.9](#6-9--host_tlm-host--device)), which carry the Host's own C2 bytes — typically its link statistics — for relay onward over the Device's C2 links.
 
 <a id="2-2--host" name="2-2--host"></a>
 ### 2.2.  Host
 
-The Host receives and caches `TELEMETRY`, `DISTAL_TLM`, and `CONFIG_REPORT` frames. It may forward `DISTAL_TLM` bytes into its own telemetry stack (e.g., injecting into the CRSF parser). The Host sends `GET_CONFIG` once after the session is established to obtain the full configuration snapshot. It sends `SET_CONFIG` when runtime parameter updates are needed, then follows up with `GET_CONFIG` to verify the change ([§8.1](#8-1--operational-flow)).
+The Host receives and caches `TELEMETRY`, `DISTAL_TLM`, and `CONFIG_REPORT` frames. It may forward `DISTAL_TLM` bytes into its own telemetry stack (e.g., injecting into the CRSF parser). The Host sends `GET_CONFIG` once after the session is established to obtain the full configuration snapshot, stating in it which GPIO bindings it can drive ([§3.3](#3-3--gpio-bindings)). It sends `SET_CONFIG` when runtime parameter updates are needed, then follows up with `GET_CONFIG` to verify the change ([§8.1](#8-1--operational-flow)). If the `CONFIG_REPORT` declares GPIO bindings, the Host drives the bound lines ([§3.3](#3-3--gpio-bindings)). It may forward bytes from its own C2 link to the Device as `HOST_TLM` ([§6.9](#6-9--host_tlm-host--device)) — typically its link statistics — so the Device can relay the Host's link health to the ground.
 
 ---
 
@@ -75,7 +76,9 @@ The per-antenna directionality blocks make `TELEMETRY` self-describing: the Host
 The guarantee holds against the worst-case frame layout:
 
 - **`TELEMETRY`** — unconditional: with all four C2 links, video, and eight antennas the frame is `3 + 5×5 + 1 + 8×7 = 85` bytes, well within budget. This is the high-rate path that carries the per-antenna pointing data.
-- **`CONFIG_REPORT`** — eight antennas coexist with all four C2 links and the video link as long as each C2 radio-config blob stays within the **48-byte working bound** the class assumes: `2 + 4×(3+48+1) + 12 + (1+8×2) + 2 = 241` bytes ≤ 255 (the video section is 12 bytes: center + bandwidth per direction, plus its `antenna_id`).
+- **`CONFIG_REPORT`** — eight antennas coexist with all four C2 links and the video link as long as each C2 radio-config blob stays within the **48-byte working bound** the class assumes: `2 + 4×(3+48+1) + 12 + (1+8×2) + 2 = 241` bytes, plus at most `1 + 2×5 = 11` for the GPIO bindings tail ([§3.3](#3-3--gpio-bindings)) — `252` ≤ 255 (the video section is 12 bytes: center + bandwidth per direction, plus its `antenna_id`).
+
+**Headroom.** That worst case leaves **3 bytes** of the 255-byte payload. `CONFIG_REPORT` therefore cannot take another optional tail of more than 3 bytes and still guarantee the worst case fits: a later extension that adds Device configuration **SHOULD** use a new message rather than lengthen `CONFIG_REPORT`. Real Devices sit far below the bound — a four-link CRSF repeater with video and no blobs or antennas sends 27 bytes, 38 with both GPIO bindings.
 
 A Device MUST NOT declare `antenna_count > 8`, and a receiver MUST treat any frame whose `antenna_count` exceeds 8 as malformed and drop it silently ([APEX — Core §3.8](APEX_Core.md#3-8--receiver-error-handling)). A Device that chooses to use C2 config blobs larger than the 48-byte working bound is responsible for keeping its own `CONFIG_REPORT` within 255 bytes — which may require fewer than eight antennas — but no Device is *required* to exceed that bound, so eight remains attainable by every Device.
 
@@ -94,6 +97,47 @@ Every C2 link carries exactly one **C2 protocol** end-to-end. The repeater is tr
 | `0xFF` | **Opaque** | Unknown/other protocol. The Host treats `DISTAL_TLM` bytes as an uninterpreted stream. |
 
 **Protocol support is not mandatory on either side.** A Device relays whatever protocol each of its links is provisioned for; a Host consumes only the protocols it understands. A Host that receives `DISTAL_TLM` for a protocol it does not support MUST NOT treat it as an error — it simply caches or discards those bytes (Core [§3.8](APEX_Core.md#3-8--receiver-error-handling)). The set of protocols a Device relays is discoverable from the per-link `c2_protocol` fields in `CONFIG_REPORT`; a Host that requires a particular protocol can check this after `GET_CONFIG`. A mixed-protocol repeater (e.g., a CRSF link and a MAVLink link) is explicitly supported.
+
+<a id="3-3--gpio-bindings" name="3-3--gpio-bindings"></a>
+### 3.3.  GPIO bindings
+
+A Device may ask the Host to signal on the connector's discrete-IO lines, Pin 3 and Pin 4 (Core [§2](APEX_Core.md#2--physical--electrical-interface-10-pin)). The Host drives the line; the Device senses it. This is the Repeater counterpart of the Activation class's GPIO bindings ([Activation §6.3](APEX_Device_Class_Activation.md#6-3--capability-frame-device--host)). Its main use is **radio coexistence**: a repeater whose relay radios share spectrum with the Host's control link can see exactly when the Host receives or transmits and schedule around it — for example, holding off its own transmissions during a Host receive so it does not desense the Host's control link.
+
+The Device declares its bindings in `CONFIG_REPORT` ([§6.3](#6-3--config_report-device--host)); the Host learns them from the `GET_CONFIG` it already sends after session establishment ([§2.2](#2-2--host)) and then drives the bound lines. Bindings are **read-only** — `SET_CONFIG` cannot change them.
+
+**Host support — "not found".** In `GET_CONFIG` the Host states which conditions and modes it can drive ([§6.5](#6-5--get_config-host--device)). A binding is driven if and only if its condition *and* its mode are both advertised; anything else is **not found**, and the Device can rely on that line staying idle. A `GET_CONFIG` without these fields — which includes every Host that predates them — advertises nothing. So the Device gets a definite answer from any Host, with no class-version change and no timeout. A Host that advertises a condition and a mode **MUST** drive every well-formed binding that uses them.
+
+Pins 3 and 4 are secondary pins. A Device that declares a binding **MUST** have requested, and been granted, the GPIO interface during discovery (Core [§5.3](APEX_Core.md#5-3--secondary-pin-assignments)). A Host **MUST** ignore every binding if it did not grant it.
+
+**Conditions** — what the Host signals:
+
+| Value | Condition | Kind | Signalled when |
+| --- | --- | --- | --- |
+| `0x00` | *(reserved)* | — | — |
+| `0x01` | `HOST_RADIO_RX` | event | The Host's control radio receives a packet. |
+| `0x02` | `HOST_RADIO_TX` | event | The Host's control radio transmits a packet (e.g. a telemetry downlink). |
+| `0x03` | `HOST_RADIO_ANY` | event | Either of the above — all Host radio activity on one line. |
+| `0x04` | `HOST_PROPS_ON` | state | Propellers on, on the ground or airborne — `HOST_STATE` `flight_state` is `PROPS_ON_GND` or `PROPS_ON_FLYING`. |
+| `0x05` | `HOST_LINK_LOST` | state | The Host's control link is lost — `HOST_STATE` `warnings.RC_LINK_LOSS`. |
+| `0x06`–`0xFF` | *(reserved)* | — | — |
+
+**Modes** — how the Host drives the line:
+
+| Value | Mode | For | Line behaviour |
+| --- | --- | --- | --- |
+| `0x00` | `LEVEL` | state | At the active level while the condition holds. |
+| `0x01` | `PULSE` | event | One pulse of `pulse_width_us` at the active level per event. |
+| `0x02` | `TOGGLE` | event | Inverts on every event — one edge per event. |
+| `0x03`–`0xFF` | *(reserved)* | — | — |
+
+Polarity uses the Activation class's `pin_and_level` encoding unchanged: bit 7 set is active-high. That also covers edge selection — `PULSE` active-high marks each event with a rising edge, active-low with a falling edge — so there is no separate edge field. `TOGGLE` is for event rates too high for distinct pulses; the Device counts edges in both directions.
+
+- A Host **MUST NOT** drive a line whose condition or mode it does not recognise, or whose mode does not fit the condition's kind (e.g. `LEVEL` on an event). Unknown means no signal, never a guess.
+- `PULSE` requires `pulse_width_us ≥ 1`. An event arriving before the previous pulse ends extends it, so close events merge; use `TOGGLE` to count them.
+- The Host drives `PULSE` from its radio path, usually inside an interrupt, so it has an implementation-defined **maximum pulse width**. A binding asking for more is driven at the Host's maximum, not refused; a Host SHOULD document its maximum. An edge-triggered Device input needs only a few microseconds, so a Device SHOULD request the shortest width its input reliably detects.
+- The Host does not drive Pins 3 or 4 for this purpose until it has the bindings; from then on a bound line idles at its inactive level.
+
+**Advisory, not an interlock.** An advertised binding is a commitment, not a hardware guarantee — a wiring fault or a Host reset can still leave the line idle — so a Device **MUST** behave safely if a bound line never moves; it must not, for example, rely on `HOST_PROPS_ON` alone to gate its transmit power. The state conditions duplicate `HOST_STATE` (Core [§3.2.5](APEX_Core.md#3-2-5--host_state-msg_id--5)) — its `flight_state` and `warnings` fields; what the line adds is latency and independence from the message layer.
 
 ---
 
@@ -141,6 +185,7 @@ The class follows the APEX framing model (Core [§3](APEX_Core.md#3--communicati
 | `6` | **SET_CONFIG** | Host → Device | Update one or more config sections. |
 | `7` | **ANTENNA_CMD** | Host → Device | Set antenna bearing target. |
 | `8` | **DISTAL_CMD** | Host → Device | *(reserved, not implemented in v1)* Inject command into distal drone via C2 link. |
+| `9` | **HOST_TLM** | Host → Device | Event-driven; Host-paced. |
 
 A receiver MUST drop unrecognised `class_msg_id` values silently (Core [§3.8](APEX_Core.md#3-8--receiver-error-handling)).
 
@@ -206,6 +251,7 @@ Returns the complete current configuration in a single frame. Each section is pr
 | *(after C2 links)* | video section | `11` or `12` | Present if bit 4 is set. 12 bytes (trailing `antenna_id`) when bit 5 is set, else 11. |
 | *(after video)* | antenna-list section | variable | Present if bit 5 is set. |
 | *(always)* | global section | `2` | Always present regardless of `capability_flags`. |
+| *(optional tail)* | GPIO bindings section | `1 + 5n` | Present only if the Device declares bindings ([§3.3](#3-3--gpio-bindings)). Absent ⇒ none. |
 
 **C2 link config section** (one per C2 link, repeated for each set bit in bits 0–3):
 
@@ -253,6 +299,26 @@ Each **antenna entry** is:
 | `0` | `encryption_state` | `u8` | `0x00` = none, `0x01` = enabled, `0x02` = enabled and verified. Read-only; encryption keys are provisioned externally. |
 | `1` | `distal_tlm_rate_hz` | `u8` | Current distal-TLM forwarding rate cap in Hz ([§7](#7--distal-tlm-forwarding-policy)). |
 
+**GPIO bindings section** (optional tail, after the global section):
+
+| Offset | Field | Width | Description |
+| --- | --- | --- | --- |
+| `0` | `n_gpio_bindings` | `u8` | Bindings that follow, `1..2` — at most one per pin. |
+| `1…` | `gpio_binding[n]` | `5` each | See below. |
+
+Each **binding**:
+
+| Offset within binding | Field | Width | Description |
+| --- | --- | --- | --- |
+| `0` | `gpio_condition` | `u8` | What the Host signals ([§3.3](#3-3--gpio-bindings)). |
+| `1` | `pin_and_level` | `u8` | Bits 0–6: pin, `3` or `4`. Bit 7: active level, `1` = active-high. Same encoding as the Activation class ([Activation §6.3](APEX_Device_Class_Activation.md#6-3--capability-frame-device--host)). |
+| `2` | `gpio_mode` | `u8` | `LEVEL`, `PULSE`, or `TOGGLE` ([§3.3](#3-3--gpio-bindings)). |
+| `3` | `pulse_width_us` | `u16` | Pulse width in µs for `PULSE` (`≥ 1`); `0` otherwise. |
+
+The section is an optional tail under the core forward-compatibility rules (Core [§3.6](APEX_Core.md#3-6--versioning)) — a compatible change, so the class version is unchanged: a `CONFIG_REPORT` without it parses as zero bindings, and an older Host ignores the appended bytes. A Device with no bindings **SHOULD** omit it, keeping its `CONFIG_REPORT` byte-identical to one from before the section existed. A section declaring more than two bindings, naming a pin other than `3` or `4`, or binding the same pin twice is malformed: the Host discards the bindings and drives nothing, but keeps the rest of the `CONFIG_REPORT`.
+
+*Example* — pulse Pin 3 active-high for 50 µs on every Host receive: `01  01 83 01 32 00` (`n_gpio_bindings = 1`; `HOST_RADIO_RX`, Pin 3 active-high `0x83`, `PULSE`, `pulse_width_us = 50`).
+
 <a id="6-4--ack-device--host" name="6-4--ack-device--host"></a>
 <a id="6-4--ack-frame-device--host" name="6-4--ack-frame-device--host"></a>
 ### 6.4.  ACK frame (Device → Host)
@@ -284,8 +350,12 @@ A rejected command is not a fault. For a rejected `SET_CONFIG`, no changes are a
 | Offset | Field | Width | Description |
 | --- | --- | --- | --- |
 | `0` | `class_msg_id` | `u8` | `5` (GET_CONFIG). |
+| `1` | `gpio_conditions_supported` | `u16` | *Optional tail.* Bit *n* set: the Host can drive GPIO condition *n* ([§3.3](#3-3--gpio-bindings)). Bit 0 is zero. |
+| `3` | `gpio_modes_supported` | `u8` | *Optional tail.* Bit *n* set: the Host can drive GPIO mode *n*. |
 
-No additional fields. The Device responds with a complete `CONFIG_REPORT` within the timing bound in [§6.9](#6-9--timing).
+The two fields are an optional tail (Core [§3.6](APEX_Core.md#3-6--versioning)). Missing bytes read as zero, and zero means **not found** — never *unknown*. A Host with no GPIO support **SHOULD** omit them, sending the one-byte `GET_CONFIG` exactly as before. A condition above 15 or a mode above 7 cannot be advertised in this form, so it is not found; a later revision extends the masks by appending.
+
+The Device responds with a complete `CONFIG_REPORT` within the timing bound in [§6.10](#6-10--timing).
 
 <a id="6-6--set_config-host--device" name="6-6--set_config-host--device"></a>
 <a id="6-6--set_config-frame-host--device" name="6-6--set_config-frame-host--device"></a>
@@ -312,7 +382,7 @@ Updates one or more configuration sections. Only sections with their bit set in 
 | `6` | Global settings | `distal_tlm_rate_hz` (`u8`) — 1 byte. |
 | `7` | *(reserved)* | Must be zero. |
 
-> **Note** — the C2 link config payload in `SET_CONFIG` (bits 0–3) omits both the leading `c2_protocol` byte and the trailing `antenna_id` byte that the corresponding `CONFIG_REPORT` section carries: both are read-only. The `SET_CONFIG` section is therefore just `c2_config_version` + `c2_config_len` + `c2_config_blob[…]`. The video TX section (bit 4) likewise omits the read-only `antenna_id`.
+> **Note** — the C2 link config payload in `SET_CONFIG` (bits 0–3) omits both the leading `c2_protocol` byte and the trailing `antenna_id` byte that the corresponding `CONFIG_REPORT` section carries: both are read-only. The `SET_CONFIG` section is therefore just `c2_config_version` + `c2_config_len` + `c2_config_blob[…]`. The video TX section (bit 4) likewise omits the read-only `antenna_id`. GPIO bindings ([§3.3](#3-3--gpio-bindings)) are read-only and have no `update_mask` bit.
 
 The Device ACKs the entire frame with a single `ACK`. If any section is rejected the entire `SET_CONFIG` is rejected and no changes are applied. The Host SHOULD send `GET_CONFIG` after a successful `ACK` to confirm the new values are in effect ([§8.1](#8-1--operational-flow)).
 
@@ -345,8 +415,23 @@ Sets the bearing target for **one listed antenna**, named by `antenna_id` ([§3.
 
 Bearing only (2D). Elevation is not commanded; the Device determines elevation from its own tracking logic or deployment geometry.
 
-<a id="6-9--timing" name="6-9--timing"></a>
-### 6.9.  Timing
+<a id="6-9--host_tlm-host--device" name="6-9--host_tlm-host--device"></a>
+<a id="6-9--host_tlm-frame-host--device" name="6-9--host_tlm-frame-host--device"></a>
+### 6.9.  HOST_TLM frame (Host → Device)
+
+The mirror of `DISTAL_TLM`. Carries raw bytes from the Host's **own** C2 link — the carrier drone's link to the ground — forwarded verbatim and tagged with their protocol, so the Device can relay them onward over its C2 links. The typical use is the Host's link statistics (for CRSF, a `0x14` LINK_STATISTICS frame): relayed down the Device's ground-facing link, they let the ground station see the carrier's link health alongside the distal drone's. The APEX layer does not interpret the contents.
+
+| Offset | Field | Width | Description |
+| --- | --- | --- | --- |
+| `0` | `class_msg_id` | `u8` | `9` (HOST_TLM). |
+| `1` | `link_index` | `u8` | Which of the **Host's** C2 links the bytes came from: `0x00` = the Host's first link, etc. The Host's links are not modelled by this class, so this is an opaque tag: a Device that needs to tell the Host's links apart uses it; a single-link Host sends `0x00`; a Device MAY ignore it. |
+| `2` | `c2_protocol` | `u8` | Protocol of the bytes that follow ([§3.1](#3-1--c2-link-protocol)): `0x00` = CRSF, `0x01` = MAVLink, `0xFF` = opaque. |
+| `3…` | `tlm_bytes[…]` | variable | Raw bytes from the Host's C2 link — complete frames of the tagged protocol. Length is `payload_length − 3`. |
+
+Fire-and-forget: no `ACK`. The Device relays the bytes over whichever of its C2 links carries the same `c2_protocol`, per its own routing rules; a Device with no such link, or no use for the bytes, drops the frame silently — not a fault. The Host is responsible for pacing ([§7](#7--distal-tlm-forwarding-policy)); a Device MAY drop frames its C2 link cannot carry in time. A class-version-1 Device predating this message drops `HOST_TLM` as an unrecognised `class_msg_id`, so a Host gets no indication of support: it simply sends, and nothing is lost but the relay.
+
+<a id="6-10--timing" name="6-10--timing"></a>
+### 6.10.  Timing
 
 | Event | Bound |
 | --- | --- |
@@ -355,6 +440,10 @@ Bearing only (2D). Elevation is not commanded; the Device determines elevation f
 | `CONFIG_REPORT` after `GET_CONFIG` | Within **500 ms** |
 | `ACK` after `SET_CONFIG` or `ANTENNA_CMD` | Within **200 ms** |
 | `DISTAL_TLM` forwarding rate cap | Configurable; default **20 Hz** |
+| `HOST_TLM` forwarding rate | Host-paced; no bound. The Device MAY drop what its C2 link cannot carry. |
+| Bound GPIO line driven ([§3.3](#3-3--gpio-bindings)) | Within **1 ms** of the Host observing the event |
+
+The GPIO bound runs from when the Host *observes* an event. The delay between the RF event itself and that observation depends on the radio and its link to the Host, and is not bounded here; a Device needing RF-accurate timing must allow for it. Hosts should drive bound lines from the radio path, not from a periodic task.
 
 ---
 
@@ -381,6 +470,8 @@ A Device that relays a given protocol already parses enough of the framing to re
 
 **Fallback for simple or opaque Devices.** A Device that cannot key by message type (including any link whose `c2_protocol` is opaque) MAY use a drop-oldest FIFO with the same rate cap. Per-type buffering is strongly recommended where the protocol is known.
 
+**The Host direction.** The same latest-wins-per-type policy is RECOMMENDED for a Host forwarding its own C2 bytes as `HOST_TLM` ([§6.9](#6-9--host_tlm-host--device)); there is no negotiated cap, so the Host SHOULD stay within what the Device's C2 link can carry alongside its normal traffic. The Device relays what it receives and MAY drop the rest.
+
 ---
 
 <a id="8--worked-example" name="8--worked-example"></a>
@@ -394,8 +485,9 @@ Expected session sequence:
 1. Discovery completes; `TELEMETRY` begins immediately.
 2. Host sends `GET_CONFIG`; Device replies with `CONFIG_REPORT`.
 3. Distal drone connects; `DISTAL_TLM` forwarding begins.
-4. Host sends `SET_CONFIG` to adjust a parameter; Device ACKs.
-5. Host sends `GET_CONFIG` to confirm the change; Device replies.
+4. Host forwards its own link statistics as `HOST_TLM`; the Device relays them toward the ground.
+5. Host sends `SET_CONFIG` to adjust a parameter; Device ACKs.
+6. Host sends `GET_CONFIG` to confirm the change; Device replies.
 
 The Host MUST always follow `SET_CONFIG` with `GET_CONFIG` to verify — the `ACK` confirms the Device processed the frame, not that the underlying RF hardware accepted the new value.
 
@@ -434,6 +526,7 @@ sequenceDiagram
     D->>H: Step 3 — TELEMETRY (distal connected, video active, bearing available)
     D->>H: Step 4a — DISTAL_TLM (CRSF battery frame, C2 link 0)
     D->>H: Step 4b — DISTAL_TLM (MAVLink heartbeat, C2 link 1)
+    H->>D: Step 4c — HOST_TLM (CRSF link statistics from the Host's own ground link)
     H->>D: Step 5 — SET_CONFIG (video TX power only)
     D->>H: Step 5 — ACK (ACCEPTED)
     H->>D: Step 6 — ANTENNA_CMD (aim antenna 0 to 135°)
@@ -565,6 +658,23 @@ The distal drone on link 1 sent a MAVLink 2 `HEARTBEAT` (msgid 0). Forwarded ver
 | 7–27 | `FD 09 00 …` | `tlm_bytes` | MAVLink 2 HEARTBEAT, verbatim (STX `FD`, len 9, msgid 0; trailing `E7 9B` CRC illustrative) |
 
 Seeing `c2_protocol = 0x01`, the Host routes these bytes to its MAVLink parser instead. The same Device thus relays two different C2 protocols concurrently, each tagged so the Host demuxes them correctly. A Host with no MAVLink parser simply drops this frame — not a fault ([§3.1](#3-1--c2-link-protocol)).
+
+#### ▸ Step 4c — HOST_TLM forwarded from the Host's own C2 link (CRSF)
+
+The Host's ground link is CRSF, and its receiver just reported link statistics (uplink RSSI −60 dBm, LQ 98 %, SNR 5 dB; downlink RSSI −62 dBm, LQ 95 %). The Host forwards the `0x14` LINK_STATISTICS frame verbatim. Inner payload 17 bytes (`LN = 11`).
+
+```
+01 05 02 11    09 00 00 C8 0C 14 3C 46 62 05 00 04 03 3E 5F 07 CD
+```
+
+| Byte(s) | Hex | Field | Value |
+| --- | --- | --- | --- |
+| 4 | `09` | `class_msg_id` | `9` (HOST_TLM) |
+| 5 | `00` | `link_index` | the Host's first C2 link |
+| 6 | `00` | `c2_protocol` | CRSF |
+| 7–20 | `C8 0C 14 …` | `tlm_bytes` | CRSF LINK_STATISTICS frame, verbatim |
+
+The Device relays the frame down C2 link 0 — its CRSF link — toward the ground station, which now sees the carrier's link health next to the distal drone's. The Device does not decode the statistics itself.
 
 #### ▸ Step 5 — Host reduces video TX power to 24 dBm
 

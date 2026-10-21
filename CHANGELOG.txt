@@ -6,6 +6,55 @@ refers to the APEX outer-header protocol version; "class version" refers to
 a device class's independently negotiated revision.
 
 
+v1.1.0 — 2026-10-09
+
+Adds GPIO bindings and HOST_TLM to the Repeater device class. Compatible
+changes: the wire version and every class version are unchanged, and
+v1.0.x endpoints interoperate with v1.1.0 endpoints.
+
+Repeater device class (class version 1)
+- GPIO bindings (compatible — appended optional tail): a repeater may ask
+  the host to signal on connector Pins 3 and 4 — HOST_RADIO_RX,
+  HOST_RADIO_TX, HOST_RADIO_ANY (events), HOST_PROPS_ON, HOST_LINK_LOST
+  (states) — so it can time its relay radios around the host's own control
+  link. Modes are LEVEL, PULSE (with a width) and TOGGLE; polarity reuses
+  the Activation class's pin_and_level encoding.
+- Bindings are declared in a new CONFIG_REPORT tail after the global
+  section. They are read-only (no SET_CONFIG bit), limited to one per pin,
+  and require the GPIO interface to have been granted at discovery. The
+  worst-case CONFIG_REPORT grows from 241 to 252 bytes, leaving 3 bytes of
+  headroom, so future additions should use new messages.
+- Host support has "not found" semantics: GET_CONFIG gains an optional tail
+  advertising the conditions and modes the host can drive. A binding is
+  driven only if both are advertised; a bare GET_CONFIG (any v1.0.x host)
+  advertises nothing, so a device gets a definite answer without a class
+  version bump. A host that advertises a condition and mode must drive
+  every well-formed binding that uses them.
+- A malformed bindings tail is discarded on its own; the rest of the
+  CONFIG_REPORT is still accepted.
+- A host has an implementation-defined maximum PULSE width; a wider request
+  is driven at that maximum. Devices should ask for the shortest width their
+  input detects.
+- HOST_TLM (class_msg_id 9, Host → Device): the mirror of DISTAL_TLM.
+  Carries raw bytes from the Host's own C2 link — typically its link
+  statistics — tagged with link_index and c2_protocol, so the Device can
+  relay the Host's link health down its ground-facing link. Fire-and-forget,
+  Host-paced, no ACK; a Device with no use for the bytes drops them. The
+  worked example gains Step 4c; Timing moves from §6.9 to §6.10.
+
+Reference implementation
+- apex_repeater_config_t gains n_gpio_bindings / gpio_bindings[], and
+  apex_repeater_gpio_binding_drivable() tells a host whether it may drive a
+  binding. Device init rejects ill-formed or undrivable bindings, and any
+  bindings declared without requesting the GPIO interface.
+- apex_repeater_host_set_gpio_support() sets what a host advertises;
+  apex_repeater_device_gpio_binding_driven() tells a device whether a
+  binding will be driven. Host support is cleared when the link drops.
+- apex_repeater_host_send_host_tlm() builds and sends HOST_TLM;
+  apex_repeater_device_hooks_t gains on_host_tlm, fired with the link
+  index, protocol and bytes. APEX_REPEATER_HOST_TLM_MAX bounds the body.
+
+
 v1.0.1 — 2026-10-08
 
 Mechanical and documentation update. No wire-protocol or reference-library
